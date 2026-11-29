@@ -1,453 +1,473 @@
-// A small hand-written 2D rigid-body engine: circles and rotated boxes,
-// gravity, SAT collision, sequential impulses with friction, and a mouse
-// spring for grabbing. No library: every line here is the game's own.
-//
-// Units are pixels, seconds and (for mass) density * area. The solver runs
-// a few impulse iterations per step and then pushes overlapping bodies apart;
-// it is tuned for a toy that stays stable when a tower of crates collapses,
-// not for a bridge simulator.
+// Tumbleyard physics: a small hand-written 2D rigid-body engine.
+// Circles and rotated boxes, SAT collision, sequential impulses with
+// friction, Baumgarte positional correction, and sleeping bodies.
+// No libraries, no network, just arithmetic.
+
+import { PHYSICS } from './config.js';
 
 let nextId = 1;
 
-export function createBody(kind, x, y, opts = {}) {
-  const mat = opts.mat || 'wood';
-  const density = opts.density ?? 0.0016;
-  let mass;
-  let inertia;
-  if (kind === 'circle') {
-    mass = density * Math.PI * opts.r * opts.r;
-    inertia = 0.5 * mass * opts.r * opts.r;
-  } else {
-    mass = density * 4 * opts.hw * opts.hh;
-    inertia = (mass * (4 * opts.hw * opts.hw + 4 * opts.hh * opts.hh)) / 12;
-  }
-  const isStatic = !!opts.isStatic;
-  return {
+export function makeBody(opts) {
+  const b = {
     id: nextId++,
-    kind,
-    x,
-    y,
-    vx: opts.vx ?? 0,
-    vy: opts.vy ?? 0,
-    angle: opts.angle ?? 0,
-    av: opts.av ?? 0,
-    r: opts.r ?? 0,
-    hw: opts.hw ?? 0,
-    hh: opts.hh ?? 0,
-    mass: isStatic ? 0 : mass,
-    invMass: isStatic ? 0 : 1 / mass,
-    invI: isStatic ? 0 : 1 / inertia,
-    rest: opts.rest ?? 0.2,
-    fric: opts.fric ?? 0.5,
-    isStatic,
-    mat,
-    tower: !!opts.tower,
-    star: !!opts.star,
+    shape: opts.shape || 'box',
+    kind: opts.kind || 'crate',
+    x: opts.x || 0,
+    y: opts.y || 0,
+    vx: opts.vx || 0,
+    vy: opts.vy || 0,
+    angle: opts.angle || 0,
+    av: opts.av || 0,
+    w: opts.w || 0,
+    h: opts.h || 0,
+    r: opts.r || 0,
+    mass: opts.mass || 1,
+    rest: opts.rest ?? 0.15,
+    fric: opts.fric ?? 0.55,
+    color: opts.color || '#b5773a',
+    isStatic: !!opts.isStatic,
     scored: false,
+    sleepTimer: 0,
+    sleeping: false,
     dead: false,
-    // Sleep state: a body that has sat still for a while freezes in place,
-    // so a tall stack stays standing instead of jittering itself apart.
-    // A fast impact, a bomb, a drag or an erase wakes it again.
-    still: 0,
-    asleep: false,
-    // Render-only: a per-body wobble seed so identical crates do not look cloned.
-    grain: opts.grain ?? Math.random(),
+    bornAt: opts.bornAt ?? 0,
   };
-}
-
-export function wakeBody(b) {
-  if (!b) return;
-  b.asleep = false;
-  b.still = 0;
-}
-
-export function wakeNear(bodies, x, y, radius) {
-  for (const b of bodies) {
-    if (b.asleep && Math.hypot(b.x - x, b.y - y) < radius) wakeBody(b);
+  if (b.shape === 'circle') {
+    b.inertia = 0.5 * b.mass * b.r * b.r;
+  } else {
+    b.inertia = (b.mass * (b.w * b.w + b.h * b.h)) / 12;
   }
+  b.invMass = b.isStatic ? 0 : 1 / b.mass;
+  b.invInertia = b.isStatic ? 0 : 1 / b.inertia;
+  return b;
 }
 
-function bodyVertices(b) {
+export function makeBox(x, y, w, h, opts = {}) {
+  return makeBody({ shape: 'box', x, y, w, h, ...opts });
+}
+
+export function makeCircle(x, y, r, opts = {}) {
+  return makeBody({ shape: 'circle', x, y, r, ...opts });
+}
+
+export function bodySpeed(b) {
+  return Math.hypot(b.vx, b.vy);
+}
+
+export function bodyCorners(b) {
   const c = Math.cos(b.angle);
   const s = Math.sin(b.angle);
-  const hw = b.hw;
-  const hh = b.hh;
+  const hw = b.w / 2;
+  const hh = b.h / 2;
+  const pts = [
+    [-hw, -hh],
+    [hw, -hh],
+    [hw, hh],
+    [-hw, hh],
+  ];
+  return pts.map(([lx, ly]) => ({
+    x: b.x + lx * c - ly * s,
+    y: b.y + lx * s + ly * c,
+  }));
+}
+
+export function boxAxes(b) {
+  const c = Math.cos(b.angle);
+  const s = Math.sin(b.angle);
   return [
-    { x: b.x + (-hw * c - -hh * s), y: b.y + (-hw * s + -hh * c) },
-    { x: b.x + (hw * c - -hh * s), y: b.y + (hw * s + -hh * c) },
-    { x: b.x + (hw * c - hh * s), y: b.y + (hw * s + hh * c) },
-    { x: b.x + (-hw * c - hh * s), y: b.y + (-hw * s + hh * c) },
+    { x: c, y: s },
+    { x: -s, y: c },
   ];
 }
 
-// Project a box's vertices on an axis; returns [min, max].
-function projectBox(b, ax, ay) {
-  const verts = bodyVertices(b);
+function projectBox(b, axis) {
+  const corners = bodyCorners(b);
   let min = Infinity;
   let max = -Infinity;
-  for (const v of verts) {
-    const d = v.x * ax + v.y * ay;
+  for (const p of corners) {
+    const d = p.x * axis.x + p.y * axis.y;
     if (d < min) min = d;
     if (d > max) max = d;
   }
-  return [min, max];
+  return { min, max };
 }
 
-function pointInBox(px, py, b) {
+function projectCircle(b, axis) {
+  const c = b.x * axis.x + b.y * axis.y;
+  return { min: c - b.r, max: c + b.r };
+}
+
+function closestPointOnBox(b, px, py) {
   const c = Math.cos(-b.angle);
   const s = Math.sin(-b.angle);
   const dx = px - b.x;
   const dy = py - b.y;
   const lx = dx * c - dy * s;
   const ly = dx * s + dy * c;
-  return Math.abs(lx) <= b.hw && Math.abs(ly) <= b.hh;
+  const cx = Math.max(-b.w / 2, Math.min(b.w / 2, lx));
+  const cy = Math.max(-b.h / 2, Math.min(b.h / 2, ly));
+  const wc = Math.cos(b.angle);
+  const ws = Math.sin(b.angle);
+  return { x: b.x + cx * wc - cy * ws, y: b.y + cx * ws + cy * wc, local: { x: cx, y: cy } };
 }
 
-// --- Collision tests. Each returns { nx, ny, pen, points: [{x, y}] } or
-// null. The normal always points from A toward B. A box resting on a box
-// gets TWO contact points, one at each end of the shared edge: with a
-// single centred point the normal impulse torques the box and the stack
-// walks itself apart one contact at a time. ---
+// Find the contacts between two bodies. Returns null or
+// { nx, ny, pen, points: [{ px, py }, ...] } with a unit normal pointing
+// from A to B. Box pairs report up to two points (the ends of the real
+// footprint) so stacks rest level instead of seesawing on one point.
+export function findContact(a, b) {
+  if (a.shape === 'circle' && b.shape === 'circle') return circleCircle(a, b);
+  if (a.shape === 'circle' && b.shape === 'box') {
+    const c = circleBox(a, b);
+    if (!c) return null;
+    return { nx: -c.nx, ny: -c.ny, pen: c.pen, points: [{ px: c.px, py: c.py }] };
+  }
+  if (a.shape === 'box' && b.shape === 'circle') {
+    const c = circleBox(b, a);
+    if (!c) return null;
+    return { nx: c.nx, ny: c.ny, pen: c.pen, points: [{ px: c.px, py: c.py }] };
+  }
+  return boxBox(a, b);
+}
 
-function collideCircleCircle(a, b) {
+function circleCircle(a, b) {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
-  const distSq = dx * dx + dy * dy;
-  const rSum = a.r + b.r;
-  if (distSq >= rSum * rSum || distSq === 0) return null;
-  const dist = Math.sqrt(distSq);
-  const nx = dx / dist;
-  const ny = dy / dist;
-  return { nx, ny, pen: rSum - dist, points: [{ x: a.x + nx * a.r, y: a.y + ny * a.r }] };
+  const dist = Math.hypot(dx, dy);
+  const minDist = a.r + b.r;
+  if (dist >= minDist || dist === 0) return null;
+  return {
+    nx: dx / dist,
+    ny: dy / dist,
+    pen: minDist - dist,
+    points: [{ px: (a.x + b.x) / 2, py: (a.y + b.y) / 2 }],
+  };
 }
 
-function collideCircleBox(circle, box) {
-  // Work in the box's local frame, where the closest point is a clamp.
-  const c = Math.cos(-box.angle);
-  const s = Math.sin(-box.angle);
-  const dx = circle.x - box.x;
-  const dy = circle.y - box.y;
-  const lx = dx * c - dy * s;
-  const ly = dx * s + dy * c;
-  const cx = Math.max(-box.hw, Math.min(box.hw, lx));
-  const cy = Math.max(-box.hh, Math.min(box.hh, ly));
-  const inside = cx === lx && cy === ly;
-  const cc = Math.cos(box.angle);
-  const ss = Math.sin(box.angle);
-  const wx = box.x + cx * cc - cy * ss;
-  const wy = box.y + cx * ss + cy * cc;
-  if (inside) {
-    // The centre is inside the box: push out along the shallowest axis.
-    const px = box.hw - Math.abs(lx);
-    const py = box.hh - Math.abs(ly);
+function circleBox(circle, box) {
+  const closest = closestPointOnBox(box, circle.x, circle.y);
+  const dx = circle.x - closest.x;
+  const dy = circle.y - closest.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist >= circle.r) return null;
+  if (dist === 0) {
+    // The center is inside the box (the closest point is the center
+    // itself): push out along the smallest local axis.
+    const lx = closest.local.x;
+    const ly = closest.local.y;
+    const px = box.w / 2 - Math.abs(lx);
+    const py = box.h / 2 - Math.abs(ly);
+    const c = Math.cos(box.angle);
+    const s = Math.sin(box.angle);
     let nx;
     let ny;
     let pen;
     if (px < py) {
-      const sign = lx >= 0 ? 1 : -1;
-      nx = cc * sign;
-      ny = ss * sign;
+      nx = (lx >= 0 ? 1 : -1) * c;
+      ny = (lx >= 0 ? 1 : -1) * s;
       pen = px + circle.r;
     } else {
-      const sign = ly >= 0 ? 1 : -1;
-      nx = -ss * sign;
-      ny = cc * sign;
+      nx = (ly >= 0 ? 1 : -1) * -s;
+      ny = (ly >= 0 ? 1 : -1) * c;
       pen = py + circle.r;
     }
-    return { nx, ny, pen, points: [{ x: wx, y: wy }] };
+    return { nx, ny, pen, px: circle.x, py: circle.y };
   }
-  const ddx = circle.x - wx;
-  const ddy = circle.y - wy;
-  const distSq = ddx * ddx + ddy * ddy;
-  if (distSq >= circle.r * circle.r || distSq === 0) return null;
-  const dist = Math.sqrt(distSq);
-  return { nx: ddx / dist, ny: ddy / dist, pen: circle.r - dist, points: [{ x: wx, y: wy }] };
+  return {
+    nx: dx / dist,
+    ny: dy / dist,
+    pen: circle.r - dist,
+    px: closest.x,
+    py: closest.y,
+  };
 }
 
-function collideBoxBox(a, b) {
-  const axes = [];
-  for (const box of [a, b]) {
-    const c = Math.cos(box.angle);
-    const s = Math.sin(box.angle);
-    axes.push([c, s]);
-    axes.push([-s, c]);
-  }
-  let bestPen = Infinity;
-  let bestNx = 0;
-  let bestNy = 0;
-  for (const [ax, ay] of axes) {
-    const [minA, maxA] = projectBox(a, ax, ay);
-    const [minB, maxB] = projectBox(b, ax, ay);
-    const overlap = Math.min(maxA, maxB) - Math.max(minA, minB);
+function boxBox(a, b) {
+  const axes = [...boxAxes(a), ...boxAxes(b)];
+  let minPen = Infinity;
+  let bestAxis = null;
+  for (const axis of axes) {
+    const pa = projectBox(a, axis);
+    const pb = projectBox(b, axis);
+    const overlap = Math.min(pa.max, pb.max) - Math.max(pa.min, pb.min);
     if (overlap <= 0) return null;
-    if (overlap < bestPen) {
-      bestPen = overlap;
-      // The normal points from A to B along this axis.
-      const dcx = (b.x - a.x) * ax + (b.y - a.y) * ay;
-      const sign = dcx >= 0 ? 1 : -1;
-      bestNx = ax * sign;
-      bestNy = ay * sign;
+    if (overlap < minPen) {
+      minPen = overlap;
+      bestAxis = axis;
     }
   }
-  // Contact points: every vertex of either box that lies inside the other,
-  // reduced to the two extreme ones along the contact tangent, so a face
-  // resting on a face is held at both ends, not balanced on one point.
-  const found = [];
-  for (const v of bodyVertices(a)) {
-    if (pointInBox(v.x, v.y, b)) found.push({ x: v.x, y: v.y });
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  if (dx * bestAxis.x + dy * bestAxis.y < 0) {
+    bestAxis = { x: -bestAxis.x, y: -bestAxis.y };
   }
-  for (const v of bodyVertices(b)) {
-    if (pointInBox(v.x, v.y, a)) found.push({ x: v.x, y: v.y });
-  }
+  // Contact point: average the corners of each box that lie inside the
+  // other one, so a resting box is pushed at its real footprint instead of
+  // at a corner picked by tie-breaking (which torques stacks apart).
+  // When no corner is inside (an edge crossing), fall back to the midpoint
+  // of the deepest vertices on each side.
+  const ca = bodyCorners(a);
+  const cb = bodyCorners(b);
+  const eps = 4;
+  const insideA = ca.filter((p) => pointInBox(b, p.x, p.y, eps));
+  const insideB = cb.filter((p) => pointInBox(a, p.x, p.y, eps));
+  const pts = [...insideA, ...insideB];
   let points;
-  if (found.length === 0) {
-    points = [{ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }];
-  } else if (found.length === 1) {
-    points = found;
-  } else {
-    const tx = -bestNy;
-    const ty = bestNx;
-    let minP = found[0];
-    let maxP = found[0];
+  if (pts.length > 0) {
+    // Keep the two points furthest apart along the contact tangent: the
+    // ends of the footprint, which is what holds a box level.
+    const tx = -bestAxis.y;
+    const ty = bestAxis.x;
+    let minP = pts[0];
+    let maxP = pts[0];
     let minD = Infinity;
     let maxD = -Infinity;
-    for (const p of found) {
+    for (const p of pts) {
       const d = p.x * tx + p.y * ty;
-      if (d < minD) {
-        minD = d;
-        minP = p;
+      if (d < minD) { minD = d; minP = p; }
+      if (d > maxD) { maxD = d; maxP = p; }
+    }
+    points = [{ px: minP.x, py: minP.y }];
+    if (Math.hypot(maxP.x - minP.x, maxP.y - minP.y) > 2) {
+      points.push({ px: maxP.x, py: maxP.y });
+    }
+  } else {
+    let deepA = ca[0];
+    let deepB = cb[0];
+    let bestA = -Infinity;
+    let bestB = -Infinity;
+    for (const p of ca) {
+      const d = p.x * bestAxis.x + p.y * bestAxis.y;
+      if (d > bestA) { bestA = d; deepA = p; }
+    }
+    for (const p of cb) {
+      const d = -(p.x * bestAxis.x + p.y * bestAxis.y);
+      if (d > bestB) { bestB = d; deepB = p; }
+    }
+    // Clamp the fallback point into the faces' real overlap along the
+    // tangent, so it never lands outside the footprint and torques the pair.
+    let px = (deepA.x + deepB.x) / 2;
+    let py = (deepA.y + deepB.y) / 2;
+    const tx = -bestAxis.y;
+    const ty = bestAxis.x;
+    const proj = (p) => p.x * tx + p.y * ty;
+    const lo = Math.max(Math.min(...ca.map(proj)), Math.min(...cb.map(proj)));
+    const hi = Math.min(Math.max(...ca.map(proj)), Math.max(...cb.map(proj)));
+    const d = Math.max(lo, Math.min(hi, proj({ x: px, y: py })));
+    const along = d - proj({ x: px, y: py });
+    px += tx * along;
+    py += ty * along;
+    points = [{ px, py }];
+  }
+  return {
+    nx: bestAxis.x,
+    ny: bestAxis.y,
+    pen: minPen,
+    points,
+  };
+}
+
+function pointInBox(b, px, py, eps) {
+  const c = Math.cos(-b.angle);
+  const s = Math.sin(-b.angle);
+  const dx = px - b.x;
+  const dy = py - b.y;
+  const lx = dx * c - dy * s;
+  const ly = dx * s + dy * c;
+  return Math.abs(lx) <= b.w / 2 + eps && Math.abs(ly) <= b.h / 2 + eps;
+}
+
+function velocityAt(b, px, py) {
+  const rx = px - b.x;
+  const ry = py - b.y;
+  return { x: b.vx - b.av * ry, y: b.vy + b.av * rx };
+}
+
+function applyImpulse(b, ix, iy, px, py) {
+  if (b.isStatic) return;
+  const lin = Math.hypot(ix, iy) * b.invMass;
+  b.vx += ix * b.invMass;
+  b.vy += iy * b.invMass;
+  const rx = px - b.x;
+  const ry = py - b.y;
+  const ang = b.invInertia * (rx * iy - ry * ix);
+  b.av += ang;
+  // Only a real hit wakes a sleeping body. The tiny impulses that hold a
+  // resting stack up every substep must not wake it, or nothing ever sleeps
+  // and the stack creeps forever.
+  if (lin > 25 || Math.abs(ang) > 0.6) {
+    b.sleeping = false;
+    b.sleepTimer = 0;
+  }
+}
+
+export function resolveContactVelocity(a, b, contact, onImpact) {
+  const { nx, ny, points } = contact;
+  let loudest = 0;
+  let loudestPoint = points[0];
+  for (const { px, py } of points) {
+    const va = velocityAt(a, px, py);
+    const vb = velocityAt(b, px, py);
+    const rvx = vb.x - va.x;
+    const rvy = vb.y - va.y;
+    const vn = rvx * nx + rvy * ny;
+    const rxA = px - a.x;
+    const ryA = py - a.y;
+    const rxB = px - b.x;
+    const ryB = py - b.y;
+    const rnA = rxA * ny - ryA * nx;
+    const rnB = rxB * ny - ryB * nx;
+    const massSum = a.invMass + b.invMass + rnA * rnA * a.invInertia + rnB * rnB * b.invInertia;
+    if (massSum === 0) continue;
+
+    if (vn < 0) {
+      const rest = vn < -120 ? Math.max(a.rest, b.rest) : 0;
+      const j = -(1 + rest) * vn / massSum;
+      const ix = j * nx;
+      const iy = j * ny;
+      applyImpulse(a, -ix, -iy, px, py);
+      applyImpulse(b, ix, iy, px, py);
+      if (-vn > loudest) {
+        loudest = -vn;
+        loudestPoint = { px, py };
       }
-      if (d > maxD) {
-        maxD = d;
-        maxP = p;
+
+      // Friction from the tangent direction.
+      const tx = -ny;
+      const ty = nx;
+      const vax = velocityAt(a, px, py);
+      const vbx = velocityAt(b, px, py);
+      const vt = (vbx.x - vax.x) * tx + (vbx.y - vax.y) * ty;
+      const mu = Math.sqrt(a.fric * b.fric);
+      let jt = -vt / massSum;
+      const maxFriction = j * mu;
+      jt = Math.max(-maxFriction, Math.min(maxFriction, jt));
+      applyImpulse(a, -jt * tx, -jt * ty, px, py);
+      applyImpulse(b, jt * tx, jt * ty, px, py);
+    }
+  }
+  if (onImpact && loudest > 140) onImpact(loudest, loudestPoint.px, loudestPoint.py, a, b);
+}
+
+export function resolveContactPosition(a, b, contact) {
+  const { nx, ny, pen, points } = contact;
+  // Push the pair apart so stacks settle instead of sinking.
+  // Split the push across the points so two contacts do not shove twice.
+  const correction = Math.max(pen - PHYSICS.slop, 0) * PHYSICS.positionCorrection / points.length / (a.invMass + b.invMass || 1);
+  if (!a.isStatic) {
+    a.x -= nx * correction * a.invMass;
+    a.y -= ny * correction * a.invMass;
+  }
+  if (!b.isStatic) {
+    b.x += nx * correction * b.invMass;
+    b.y += ny * correction * b.invMass;
+  }
+}
+
+export function pointInBody(b, px, py) {
+  if (b.shape === 'circle') {
+    return Math.hypot(px - b.x, py - b.y) <= b.r;
+  }
+  const c = Math.cos(-b.angle);
+  const s = Math.sin(-b.angle);
+  const dx = px - b.x;
+  const dy = py - b.y;
+  const lx = dx * c - dy * s;
+  const ly = dx * s + dy * c;
+  return Math.abs(lx) <= b.w / 2 && Math.abs(ly) <= b.h / 2;
+}
+
+export function stepWorld(bodies, dt, gravityScale, wind, onImpact) {
+  const sub = PHYSICS.substeps;
+  const h = dt / sub;
+  for (let s = 0; s < sub; s++) {
+    for (const b of bodies) {
+      if (b.isStatic || b.dead || b.sleeping) continue;
+      b.vy += PHYSICS.gravity * gravityScale * h;
+      b.vx += wind * h;
+      const drag = 1 - PHYSICS.airDrag * h;
+      b.vx *= drag;
+      b.vy *= drag;
+      b.av *= 1 - PHYSICS.angularDrag * h;
+      const sp = Math.hypot(b.vx, b.vy);
+      if (sp > PHYSICS.maxSpeed) {
+        b.vx *= PHYSICS.maxSpeed / sp;
+        b.vy *= PHYSICS.maxSpeed / sp;
       }
+      b.x += b.vx * h;
+      b.y += b.vy * h;
+      b.angle += b.av * h;
     }
-    points = minP === maxP ? [minP] : [minP, maxP];
-  }
-  return { nx: bestNx, ny: bestNy, pen: bestPen, points };
-}
-
-export function collide(a, b) {
-  if (a.kind === 'circle' && b.kind === 'circle') return collideCircleCircle(a, b);
-  if (a.kind === 'circle' && b.kind === 'box') {
-    const c = collideCircleBox(a, b);
-    return c ? { nx: -c.nx, ny: -c.ny, pen: c.pen, points: c.points } : null;
-  }
-  if (a.kind === 'box' && b.kind === 'circle') return collideCircleBox(b, a);
-  return collideBoxBox(a, b);
-}
-
-// --- Impulse solver ---
-
-function applyImpulse(body, ix, iy, px, py) {
-  if (body.invMass === 0 || body.asleep) return;
-  body.vx += ix * body.invMass;
-  body.vy += iy * body.invMass;
-  const rx = px - body.x;
-  const ry = py - body.y;
-  body.av += body.invI * (rx * iy - ry * ix);
-}
-
-// Effective inverse mass: a sleeping body behaves as a static one until woken.
-function effInvMass(b) {
-  return b.asleep ? 0 : b.invMass;
-}
-
-function effInvI(b) {
-  return b.asleep ? 0 : b.invI;
-}
-
-function solveContact(a, b, contact) {
-  const { nx, ny, px, py } = contact;
-  const rax = px - a.x;
-  const ray = py - a.y;
-  const rbx = px - b.x;
-  const rby = py - b.y;
-  // Relative velocity at the contact point, including rotation.
-  const rvx = b.vx + -b.av * rby - (a.vx + -a.av * ray);
-  const rvy = b.vy + b.av * rbx - (a.vy + a.av * rax);
-  const vn = rvx * nx + rvy * ny;
-  const raCn = rax * ny - ray * nx;
-  const rbCn = rbx * ny - rby * nx;
-  const massSum =
-    effInvMass(a) + effInvMass(b) + raCn * raCn * effInvI(a) + rbCn * rbCn * effInvI(b);
-  if (massSum === 0) return;
-  // Restitution only for a real impact, so resting stacks do not jitter.
-  // The bias is taken from the first iteration's approach speed.
-  if (contact.vn0 === undefined) {
-    contact.vn0 = vn;
-    contact.rest = vn < -45 ? Math.max(a.rest, b.rest) : 0;
-  }
-  // The target separating velocity: the larger of the Baumgarte push that
-  // closes the penetration over the next few steps and the restitution
-  // bounce of a real impact. A resting contact aims for a small outward
-  // drift, never a jump, so the stack never separates and free-falls.
-  const targetVn = Math.max(contact.bias ?? 0, -contact.rest * contact.vn0);
-  let jn = (targetVn - vn) / massSum;
-  const accN = Math.max(0, contact.accN + jn);
-  jn = accN - contact.accN;
-  contact.accN = accN;
-  // A hard hit wakes both bodies, so an impact on a sleeping stack
-  // propagates: the body it lands on wakes, and the impulse it passes
-  // down wakes the next one. A resting contact's impulse is far smaller.
-  if (jn > 350) {
-    wakeBody(a);
-    wakeBody(b);
-  }
-  applyImpulse(a, -jn * nx, -jn * ny, px, py);
-  applyImpulse(b, jn * nx, jn * ny, px, py);
-  // Friction, clamped by Coulomb's law against the accumulated normal impulse.
-  const tx = -ny;
-  const ty = nx;
-  const rvx2 = b.vx + -b.av * rby - (a.vx + -a.av * ray);
-  const rvy2 = b.vy + b.av * rbx - (a.vy + a.av * rax);
-  const vt = rvx2 * tx + rvy2 * ty;
-  const raCt = rax * ty - ray * tx;
-  const rbCt = rbx * ty - rby * tx;
-  const massT = effInvMass(a) + effInvMass(b) + raCt * raCt * effInvI(a) + rbCt * rbCt * effInvI(b);
-  if (massT === 0) return;
-  const mu = Math.sqrt(a.fric * b.fric);
-  let jt = -vt / massT;
-  const accT = Math.max(-mu * accN, Math.min(mu * accN, contact.accT + jt));
-  jt = accT - contact.accT;
-  contact.accT = accT;
-  applyImpulse(a, -jt * tx, -jt * ty, px, py);
-  applyImpulse(b, jt * tx, jt * ty, px, py);
-}
-
-function correctPosition(a, b, contact) {
-  // A safety net for deep overlaps (a spawn inside another body), not the
-  // main de-penetration: the solver's velocity bias does that gently.
-  const totalInv = effInvMass(a) + effInvMass(b);
-  if (totalInv === 0) return;
-  const percent = 0.2;
-  const slop = 1.0;
-  const push = (Math.max(contact.pen - slop, 0) / totalInv) * percent;
-  a.x -= contact.nx * push * effInvMass(a);
-  a.y -= contact.ny * push * effInvMass(a);
-  b.x += contact.nx * push * effInvMass(b);
-  b.y += contact.ny * push * effInvMass(b);
-}
-
-// One fixed step: gravity, drag spring, integrate, collide, solve.
-export function stepBodies(bodies, dt, opts) {
-  const gravity = opts.gravity;
-  const wind = opts.wind ?? 0;
-  const drag = opts.drag; // { body, x, y } or null
-  if (drag && drag.body && drag.body.asleep) wakeBody(drag.body);
-  for (const b of bodies) {
-    if (b.isStatic || b.dead || b.asleep) continue;
-    b.vy += gravity * dt;
-    b.vx += wind * dt;
-    // Gentle air drag so nothing spins or slides forever.
-    b.vx *= 0.999;
-    b.vy *= 0.9995;
-    b.av *= 0.995;
-    if (drag && drag.body === b) {
-      const kx = (drag.x - b.x) * 42;
-      const ky = (drag.y - b.y) * 42;
-      b.vx += (kx - b.vx * 9) * dt;
-      b.vy += (ky - b.vy * 9) * dt;
-    }
-  }
-  for (const b of bodies) {
-    if (b.isStatic || b.dead || b.asleep) continue;
-    b.x += b.vx * dt;
-    b.y += b.vy * dt;
-    b.angle += b.av * dt;
-    // A nearly still body gets extra damping, so a stack that has settled
-    // stays settled instead of creeping apart one contact at a time.
-    const speed = Math.hypot(b.vx, b.vy) + Math.abs(b.av) * 20;
-    if (speed < 15) {
-      b.vx *= 0.86;
-      b.vy *= 0.86;
-      b.av *= 0.86;
-    }
-    // Clamp runaway speeds so a bomb never fires a crate through a wall.
-    const sp = Math.hypot(b.vx, b.vy);
-    if (sp > 1500) {
-      b.vx = (b.vx / sp) * 1500;
-      b.vy = (b.vy / sp) * 1500;
-    }
-    if (Math.abs(b.av) > 14) b.av = Math.sign(b.av) * 14;
-  }
-  const contacts = [];
-  const alive = bodies.filter((b) => !b.dead);
-  for (let i = 0; i < alive.length; i++) {
-    for (let j = i + 1; j < alive.length; j++) {
-      const a = alive[i];
-      const b = alive[j];
-      if (a.isStatic && b.isStatic) continue;
-      // Cheap broad phase: bounding circles.
-      const rr = (a.kind === 'circle' ? a.r : Math.hypot(a.hw, a.hh)) +
-        (b.kind === 'circle' ? b.r : Math.hypot(b.hw, b.hh));
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      if (dx * dx + dy * dy > rr * rr) continue;
-      const c = collide(a, b);
-      if (c) {
-        // Baumgarte bias: close the penetration at 20% per step, as a
-        // velocity the solver aims for, so resting bodies never separate
-        // and free-fall back onto each other.
-        const bias = (0.2 * Math.max(c.pen - 0.5, 0)) / dt;
-        for (const p of c.points) {
-          contacts.push({ a, b, accN: 0, accT: 0, bias, nx: c.nx, ny: c.ny, pen: c.pen, px: p.x, py: p.y });
+    // Collect every contact first, then solve velocities over several
+    // iterations: a single left-to-right pass biases two-point contacts
+    // (the first point's impulse always spins the body into the second),
+    // which walks stacks apart. Iterating converges the pair.
+    const contacts = [];
+    for (let i = 0; i < bodies.length; i++) {
+      const a = bodies[i];
+      if (a.dead) continue;
+      for (let j = i + 1; j < bodies.length; j++) {
+        const b = bodies[j];
+        if (b.dead) continue;
+        if (a.isStatic && b.isStatic) continue;
+        if (a.sleeping && b.sleeping) continue;
+        const contact = findContact(a, b);
+        if (contact) {
+          contacts.push({ a, b, contact });
+          if (a.sleeping && bodySpeed(b) > 60) a.sleeping = false;
+          if (b.sleeping && bodySpeed(a) > 60) b.sleeping = false;
         }
       }
     }
-  }
-  // A fast body hitting a sleeping one wakes it, so a wrecking ball can
-  // still bring a frozen tower down.
-  for (const c of contacts) {
-    if (c.a.asleep && !c.b.asleep && bodySpeed(c.b) > 80) wakeBody(c.a);
-    if (c.b.asleep && !c.a.asleep && bodySpeed(c.a) > 80) wakeBody(c.b);
-  }
-  // Several light iterations settle stacks; impulses accumulate across
-  // iterations and never reverse, so a stack converges instead of jittering.
-  for (let iter = 0; iter < 12; iter++) {
-    for (const c of contacts) solveContact(c.a, c.b, c);
-  }
-  let hardest = 0;
-  for (const c of contacts) {
-    correctPosition(c.a, c.b, c);
-    hardest = Math.max(hardest, c.pen);
-  }
-  // Sleep: a body whose post-solve motion is tiny for half a second
-  // freezes, and stays frozen until something fast wakes it.
-  for (const b of bodies) {
-    if (b.isStatic || b.dead || b.asleep) continue;
-    const speed = Math.hypot(b.vx, b.vy) + Math.abs(b.av) * 20;
-    if (speed < 12) {
-      b.still += dt;
-      if (b.still > 0.5) {
-        b.asleep = true;
+    for (let iter = 0; iter < 8; iter++) {
+      for (const { a, b, contact } of contacts) {
+        resolveContactVelocity(a, b, contact, iter === 0 ? onImpact : null);
+      }
+    }
+    for (const { a, b, contact } of contacts) {
+      resolveContactPosition(a, b, contact);
+    }
+    for (const b of bodies) {
+      if (b.isStatic || b.dead) continue;
+      if (b.sleeping) {
+        // Contacts still nudge sleeping bodies; keep their stored velocity
+        // at zero so nothing wakes up with a stale shove.
         b.vx = 0;
         b.vy = 0;
         b.av = 0;
+        continue;
       }
-    } else {
-      b.still = 0;
+      if (bodySpeed(b) < PHYSICS.sleepSpeed && Math.abs(b.av) < PHYSICS.sleepAngular) {
+        b.sleepTimer += h;
+        if (b.sleepTimer > PHYSICS.sleepTime) {
+          b.sleeping = true;
+          b.vx = 0;
+          b.vy = 0;
+          b.av = 0;
+        }
+      } else {
+        b.sleepTimer = 0;
+      }
     }
   }
-  return { contacts, hardest };
 }
 
-// The point-in-body test the grab and erase tools use.
-export function bodyAt(bodies, x, y) {
-  for (let i = bodies.length - 1; i >= 0; i--) {
-    const b = bodies[i];
-    if (b.dead || b.isStatic) continue;
-    if (b.kind === 'circle') {
-      const dx = x - b.x;
-      const dy = y - b.y;
-      if (dx * dx + dy * dy <= b.r * b.r) return b;
-    } else if (pointInBox(x, y, b)) {
-      return b;
-    }
+export function explodeAt(bodies, x, y, radius, power, onBlast) {
+  for (const b of bodies) {
+    if (b.isStatic || b.dead) continue;
+    const dx = b.x - x;
+    const dy = b.y - y;
+    const dist = Math.hypot(dx, dy);
+    if (dist > radius + Math.max(b.r, b.w / 2)) continue;
+    const fall = 1 - Math.min(dist / radius, 1);
+    const push = power * (0.35 + 0.65 * fall);
+    const nx = dist === 0 ? 0 : dx / dist;
+    const ny = dist === 0 ? -1 : dy / dist;
+    b.sleeping = false;
+    b.sleepTimer = 0;
+    b.vx += nx * push;
+    b.vy += (ny * push - push * 0.45);
+    b.av += (Math.random() - 0.5) * 9 * fall;
+    if (onBlast) onBlast(b, fall);
   }
-  return null;
-}
-
-export function bodySpeed(b) {
-  return Math.hypot(b.vx, b.vy);
 }

@@ -3,78 +3,101 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tumbleyard — Build it, break it, topple the star</title>
-<meta name="description" content="A physics sandbox: stack crates and planks, drop wrecking balls, blow things up, and topple the golden star crate into the goal pit.">
+<title>Tumbleyard — a physics sandbox</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="./style.css">
 </head>
 <body>
-<main class="stage">
-  <canvas id="game" width="1280" height="720" aria-label="Tumbleyard physics sandbox game"></canvas>
+<div id="stage">
+  <canvas id="game" width="1280" height="720" aria-label="Tumbleyard physics sandbox: slingshot wrecking balls at a tower to knock the star into the goal pit"></canvas>
 
-  <div id="hud" class="hud" role="status">
-    <div class="hud-left"><span class="hud-label">SCORE</span> <span id="score">0</span><span class="hud-sep">·</span><span class="hud-label">BEST</span> <span id="best">0</span></div>
-    <div id="goal" class="hud-goal">Topple the star crate into the glowing pit</div>
-    <div class="hud-right"><span class="hud-label">BALLS</span> <span id="drops">10</span><span class="hud-sep">·</span><span id="mode-label">CHALLENGE</span></div>
-  </div>
-  <div id="message" class="message" hidden></div>
-
-  <div id="toolbar" class="toolbar" role="toolbar" aria-label="Build and spawn tools">
-    <div class="tools">
-      <button type="button" class="tool active" data-tool="ball" title="Drag to throw a steel ball, click to drop it (1)">Ball <kbd>1</kbd></button>
-      <button type="button" class="tool" data-tool="crate" title="Stack a wooden crate (2)">Crate <kbd>2</kbd></button>
-      <button type="button" class="tool" data-tool="plank" title="Place a wooden plank (3)">Plank <kbd>3</kbd></button>
-      <button type="button" class="tool" data-tool="wheel" title="Roll in a wheel (4)">Wheel <kbd>4</kbd></button>
-      <button type="button" class="tool" data-tool="bomb" title="Blow things apart (5)">Bomb <kbd>5</kbd></button>
-      <button type="button" class="tool" data-tool="grab" title="Drag pieces around (6)">Grab <kbd>6</kbd></button>
-      <button type="button" class="tool" data-tool="erase" title="Remove a piece (7)">Erase <kbd>7</kbd></button>
+  <header id="topbar">
+    <div class="brand">TUMBLE<span>YARD</span></div>
+    <div class="modes" role="group" aria-label="Game mode">
+      <button id="mode-challenge" class="mode-btn active" type="button">Challenge</button>
+      <button id="mode-sandbox" class="mode-btn" type="button">Sandbox</button>
     </div>
-    <div class="controls">
-      <label class="gravity">Gravity <input id="gravity" type="range" min="-0.5" max="2" step="0.05" value="1" aria-label="Gravity strength"> <span id="gravity-value">1.0×</span></label>
-      <label class="wind"><input id="wind" type="checkbox"> Wind</label>
-      <button type="button" id="mode-challenge" class="mode-btn active" title="Challenge: topple the star with 10 balls">Challenge</button>
-      <button type="button" id="mode-sandbox" class="mode-btn" title="Sandbox: unlimited pieces, no rules">Sandbox</button>
-      <button type="button" id="clear-btn" title="Clear the yard (C)">Clear</button>
-      <button type="button" id="restart-btn" title="Restart the run (R)">Restart</button>
-      <button type="button" id="pause-btn" title="Pause (P)">Pause</button>
-      <button type="button" id="sound-btn" title="Sound on/off (M)">Sound: on</button>
+    <div class="stats">
+      <span class="stat">Score <b id="hud-score">0</b></span>
+      <span class="stat">Best <b id="hud-best">0</b></span>
+      <span class="stat" id="balls-stat">Balls <b id="hud-balls">5</b></span>
+      <span class="stat" id="hud-status">Knock the star into the pit!</span>
+    </div>
+    <div class="top-actions">
+      <button id="btn-pause" type="button" title="Pause (P)">II</button>
+      <button id="btn-restart" type="button" title="Restart (R)">&#8635;</button>
+      <button id="btn-sound" type="button" title="Sound (M)">&#9834;</button>
+    </div>
+  </header>
+
+  <div id="toolbar">
+    <div class="tools" role="group" aria-label="Build tools">
+      <button class="tool active" data-tool="ball" type="button"><span class="ic">&#9679;</span>Ball <kbd>1</kbd></button>
+      <button class="tool" data-tool="crate" type="button"><span class="ic">&#9632;</span>Crate <kbd>2</kbd></button>
+      <button class="tool" data-tool="plank" type="button"><span class="ic">&#9644;</span>Plank <kbd>3</kbd></button>
+      <button class="tool" data-tool="wheel" type="button"><span class="ic">&#9719;</span>Wheel <kbd>4</kbd></button>
+      <button class="tool" data-tool="bomb" type="button"><span class="ic">&#10042;</span>Bomb <kbd>5</kbd></button>
+      <button class="tool" data-tool="grab" type="button"><span class="ic">&#9995;</span>Grab <kbd>6</kbd></button>
+      <button class="tool" data-tool="erase" type="button"><span class="ic">&#10005;</span>Erase <kbd>7</kbd></button>
+    </div>
+    <div class="sliders">
+      <label>Gravity <input id="gravity" type="range" min="20" max="200" value="100"><span id="gravity-val">1.0x</span></label>
+      <label>Wind <input id="wind" type="range" min="-100" max="100" value="0"><span id="wind-val">0</span></label>
+      <button id="btn-clear" type="button" title="Clear spawned pieces (C)">Clear</button>
     </div>
   </div>
 
-  <div id="title-overlay" class="overlay">
+  <div id="hint">Drag from the slingshot to throw a ball &middot; Click to place pieces &middot; P pause &middot; R restart</div>
+
+  <div id="overlay-title" class="overlay">
     <div class="panel">
-      <h1>TUMBLEYARD</h1>
+      <h1>TUMBLE<span>YARD</span></h1>
       <p class="tagline">Build it. Break it. Topple the star.</p>
-      <p class="howto">A wobbly tower guards a golden star crate. Drag to throw wrecking balls at it, build ramps from crates and planks, or blow the whole thing up, and knock the star into the glowing goal pit. Ten balls per run, and a bomb costs a ball too. Pieces that fall off the platform score.</p>
-      <p class="howto">Or ignore the challenge entirely: switch to Sandbox and stack, roll and explode as much as you like.</p>
-      <div class="start-row">
-        <button type="button" id="start-challenge" class="big-btn">Start challenge</button>
-        <button type="button" id="start-sandbox" class="big-btn secondary">Free play sandbox</button>
+      <p class="blurb">A wobbly tower guards a golden star on a wooden platform. Fling wrecking
+      balls, stack crates and planks, roll wheels through the wreckage, or just blow it all up
+      &mdash; and knock the star into the glowing goal pit. Five balls per run. Or ignore the
+      rules entirely in Sandbox mode.</p>
+      <div class="panel-btns">
+        <button id="play-challenge" class="big-btn" type="button">Play Challenge</button>
+        <button id="play-sandbox" class="big-btn ghost" type="button">Open Sandbox</button>
       </div>
-      <p class="keys">Drag to throw a ball · click to spawn · drag with Grab · 1–7 tools · gravity slider · P pause · R restart · M sound</p>
+      <p class="keys">1&ndash;7 tools &middot; P pause &middot; R restart &middot; M sound &middot; C clear</p>
     </div>
   </div>
 
-  <div id="paused-overlay" class="overlay" hidden>
+  <div id="overlay-pause" class="overlay hidden">
     <div class="panel small">
       <h2>Paused</h2>
-      <p>Press P or click Resume to keep playing.</p>
-      <button type="button" id="resume-btn" class="big-btn">Resume</button>
+      <p>Take a breath. The tower isn't going anywhere. Probably.</p>
+      <button id="btn-resume" class="big-btn" type="button">Resume</button>
     </div>
   </div>
 
-  <div id="over-overlay" class="overlay" hidden>
+  <div id="overlay-win" class="overlay hidden">
     <div class="panel small">
-      <h2 id="over-title">Star secured!</h2>
-      <p id="over-text">The star crate landed in the goal pit.</p>
-      <p class="over-score">Score <strong id="over-score">0</strong> · Best <strong id="over-best">0</strong></p>
-      <button type="button" id="again-btn" class="big-btn">Play again</button>
+      <h2>&#9733; Star in the pit! &#9733;</h2>
+      <p id="win-text">The star rolled home.</p>
+      <p class="final-score">Score <b id="win-score">0</b></p>
+      <div class="panel-btns">
+        <button id="btn-again" class="big-btn" type="button">Play again</button>
+        <button id="btn-win-sandbox" class="big-btn ghost" type="button">Sandbox</button>
+      </div>
     </div>
   </div>
 
-  <p id="status" class="sr-only" aria-live="polite"></p>
-  <noscript><p class="hint">Tumbleyard needs JavaScript to run.</p></noscript>
-</main>
-<script type="module" src="src/main.js"></script>
+  <div id="overlay-lose" class="overlay hidden">
+    <div class="panel small">
+      <h2>Out of balls</h2>
+      <p>The star is still standing. Rebuild, re-aim, and knock it down.</p>
+      <div class="panel-btns">
+        <button id="btn-retry" class="big-btn" type="button">Try again</button>
+        <button id="btn-lose-sandbox" class="big-btn ghost" type="button">Sandbox</button>
+      </div>
+    </div>
+  </div>
+
+  <p id="status" role="status" aria-live="polite"></p>
+</div>
+<script type="module" src="./src/main.js"></script>
 </body>
 </html>

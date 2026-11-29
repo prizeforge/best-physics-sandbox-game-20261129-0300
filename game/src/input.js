@@ -1,134 +1,150 @@
-// Pointer and keyboard input. The game reads the frame's clicks and ball
-// launches from here and the live pointer for grabbing and ghost previews;
-// toolbar buttons and keys only change which tool is selected.
-//
-// The ball is a slingshot: press and drag to aim, release to throw; a
-// press without a drag just drops the ball. Every other tool acts on the
-// press itself.
-import { TOOLS } from './config.js';
+// Tumbleyard input: mouse and touch controls for every tool, plus the
+// keyboard shortcuts. The canvas reports pointer positions in world pixels.
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_RESTART = 4;
-export const ACTION_MUTE = 8;
-export const ACTION_CLEAR = 16;
+import { SLINGSHOT, WORLD } from './config.js';
+import { pointInBody } from './physics.js';
 
-const LAUNCH_POWER = 4;
-const LAUNCH_MAX = 550;
-const DRAG_MIN = 12;
+const TOOL_KEYS = { 1: 'ball', 2: 'crate', 3: 'plank', 4: 'wheel', 5: 'bomb', 6: 'grab', 7: 'erase' };
 
-export function createInput(canvas) {
-  const state = {
+export function createInput(canvas, game) {
+  const input = {
     tool: 'ball',
-    pointerX: 0,
-    pointerY: 0,
-    pointerDown: false,
-    pointerInside: false,
-    dragStartX: 0,
-    dragStartY: 0,
-    dragging: false,
-    clicks: [], // { x, y, tool } consumed once per step
-    launches: [], // { x, y, vx, vy } consumed once per step
-    actions: 0,
+    mouse: { x: 0, y: 0, down: false },
+    aiming: false,
+    aimPoint: { x: SLINGSHOT.x, y: SLINGSHOT.y },
+    grabbed: null,
+    grabOffset: { x: 0, y: 0 },
+    mouseTrail: [],
   };
 
-  function canvasPoint(event) {
+  function toWorld(e) {
     const rect = canvas.getBoundingClientRect();
     return {
-      x: ((event.clientX - rect.left) / rect.width) * canvas.width,
-      y: ((event.clientY - rect.top) / rect.height) * canvas.height,
+      x: ((e.clientX - rect.left) / rect.width) * WORLD.width,
+      y: ((e.clientY - rect.top) / rect.height) * WORLD.height,
     };
   }
 
-  canvas.addEventListener('pointerdown', (event) => {
-    event.preventDefault();
-    const p = canvasPoint(event);
-    state.pointerX = p.x;
-    state.pointerY = p.y;
-    state.pointerDown = true;
-    state.pointerInside = true;
-    state.dragStartX = p.x;
-    state.dragStartY = p.y;
-    state.dragging = true;
-    // Only the ball waits for the release; every other tool acts at once.
-    if (state.tool !== 'ball') {
-      state.clicks.push({ x: p.x, y: p.y, tool: state.tool });
+  function topBodyAt(x, y) {
+    const bodies = game.world.bodies;
+    for (let i = bodies.length - 1; i >= 0; i--) {
+      const b = bodies[i];
+      if (b.dead || b.isStatic) continue;
+      if (pointInBody(b, x, y)) return b;
     }
-    canvas.setPointerCapture(event.pointerId);
-  });
-  canvas.addEventListener('pointermove', (event) => {
-    const p = canvasPoint(event);
-    state.pointerX = p.x;
-    state.pointerY = p.y;
-    state.pointerInside = true;
-  });
-  canvas.addEventListener('pointerup', () => {
-    if (state.dragging && state.tool === 'ball') {
-      const dx = state.dragStartX - state.pointerX;
-      const dy = state.dragStartY - state.pointerY;
-      const dist = Math.hypot(dx, dy);
-      if (dist > DRAG_MIN) {
-        const clamp = (v) => Math.max(-LAUNCH_MAX, Math.min(LAUNCH_MAX, v));
-        state.launches.push({
-          x: state.dragStartX,
-          y: state.dragStartY,
-          vx: clamp(dx * LAUNCH_POWER),
-          vy: clamp(dy * LAUNCH_POWER),
-        });
-      } else {
-        state.clicks.push({ x: state.dragStartX, y: state.dragStartY, tool: 'ball' });
-      }
-    }
-    state.pointerDown = false;
-    state.dragging = false;
-  });
-  canvas.addEventListener('pointerleave', () => {
-    state.pointerInside = false;
-    state.pointerDown = false;
-    state.dragging = false;
-  });
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+    return null;
+  }
 
-  window.addEventListener('keydown', (event) => {
-    if (event.repeat) return;
-    const tool = TOOLS.find((t) => t.key === event.key);
-    if (tool) {
-      state.tool = tool.id;
+  function launchFromAim() {
+    const dx = SLINGSHOT.x - input.aimPoint.x;
+    const dy = SLINGSHOT.y - input.aimPoint.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 12) return false;
+    const vx = dx * SLINGSHOT.power;
+    const vy = dy * SLINGSHOT.power;
+    return game.tryLaunch(vx, vy);
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (!game.canPlay()) return;
+    game.unlockSound();
+    const p = toWorld(e);
+    input.mouse = { x: p.x, y: p.y, down: true };
+    input.mouseTrail = [{ x: p.x, y: p.y, t: performance.now() }];
+    canvas.setPointerCapture(e.pointerId);
+    const tool = input.tool;
+    if (tool === 'ball') {
+      const d = Math.hypot(p.x - SLINGSHOT.x, p.y - SLINGSHOT.y);
+      if (d < 90) {
+        input.aiming = true;
+        input.aimPoint = { x: p.x, y: p.y };
+      } else {
+        game.status('Drag from the slingshot to aim. Click near the ball to grab it.');
+      }
       return;
     }
-    if (event.code === 'Space' || event.code === 'Enter') {
-      state.actions |= ACTION_CONFIRM;
-      event.preventDefault();
-    } else if (event.key === 'p' || event.key === 'P' || event.key === 'Escape') {
-      state.actions |= ACTION_PAUSE;
-    } else if (event.key === 'r' || event.key === 'R') {
-      state.actions |= ACTION_RESTART;
-    } else if (event.key === 'm' || event.key === 'M') {
-      state.actions |= ACTION_MUTE;
-    } else if (event.key === 'c' || event.key === 'C') {
-      state.actions |= ACTION_CLEAR;
+    if (tool === 'grab') {
+      const b = topBodyAt(p.x, p.y);
+      if (b && game.canGrab(b)) {
+        input.grabbed = b;
+        input.grabOffset = { x: b.x - p.x, y: b.y - p.y };
+        b.sleeping = false;
+        b.sleepTimer = 0;
+      }
+      return;
+    }
+    if (tool === 'erase') {
+      const b = topBodyAt(p.x, p.y);
+      if (b) game.eraseBody(b);
+      return;
+    }
+    game.placeTool(tool, p.x, p.y);
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    const p = toWorld(e);
+    input.mouse = { x: p.x, y: p.y, down: input.mouse.down };
+    input.mouseTrail.push({ x: p.x, y: p.y, t: performance.now() });
+    if (input.mouseTrail.length > 6) input.mouseTrail.shift();
+    if (input.aiming) {
+      let dx = p.x - SLINGSHOT.x;
+      let dy = p.y - SLINGSHOT.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > SLINGSHOT.maxPull) {
+        dx = (dx / dist) * SLINGSHOT.maxPull;
+        dy = (dy / dist) * SLINGSHOT.maxPull;
+      }
+      input.aimPoint = { x: SLINGSHOT.x + dx, y: SLINGSHOT.y + dy };
+    }
+    if (input.grabbed) {
+      const b = input.grabbed;
+      const tx = p.x + input.grabOffset.x;
+      const ty = p.y + input.grabOffset.y;
+      b.vx = (tx - b.x) * 14;
+      b.vy = (ty - b.y) * 14;
+      b.av *= 0.7;
+      b.sleeping = false;
     }
   });
 
+  function endPointer(e) {
+    if (input.aiming) {
+      input.aiming = false;
+      const ok = launchFromAim();
+      if (!ok) game.status('That pull was too short to throw. Pull further back.');
+    }
+    input.grabbed = null;
+    input.mouse.down = false;
+  }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat) return;
+    const key = e.key.toLowerCase();
+    if (TOOL_KEYS[e.key]) {
+      game.setTool(TOOL_KEYS[e.key]);
+      return;
+    }
+    if (key === 'p' || key === 'escape') game.togglePause();
+    else if (key === 'r') game.restart();
+    else if (key === 'm') game.toggleSound();
+    else if (key === 'c') game.clearSpawned();
+    else if (key === ' ') {
+      e.preventDefault();
+      game.togglePause();
+    }
+  });
+
+  return input;
+}
+
+// Velocity the slingshot would give for the current pull.
+export function launchVelocity(aimPoint) {
   return {
-    state,
-    setTool(id) {
-      state.tool = id;
-    },
-    takeClicks() {
-      const out = state.clicks;
-      state.clicks = [];
-      return out;
-    },
-    takeLaunches() {
-      const out = state.launches;
-      state.launches = [];
-      return out;
-    },
-    takeActions() {
-      const out = state.actions;
-      state.actions = 0;
-      return out;
-    },
+    x: (SLINGSHOT.x - aimPoint.x) * SLINGSHOT.power,
+    y: (SLINGSHOT.y - aimPoint.y) * SLINGSHOT.power,
   };
 }

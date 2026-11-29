@@ -1,378 +1,328 @@
-// Boot and the one loop: input is read every frame, the world advances in
-// fixed 1/60 s steps, and the renderer paints what is there. The game moves
-// between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the tower jitter. ?shot=collapse|sandbox|win|title (with
-// &seed=N) stages that scene instead of running the loop, paints it twice
-// and sets window.__shotReady for a screenshot.
-import { BEST_KEY, BODY_STYLE, DROPS_PER_RUN, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { bodyAt } from './physics.js';
+// Tumbleyard main: the game loop, the state machine, the HUD wiring and
+// the bridge between input, world, physics, render and audio.
+
+import { WORLD, CHALLENGE, SLINGSHOT } from './config.js';
+import { stepWorld, bodySpeed } from './physics.js';
 import {
-  EVENT_BOOM,
-  EVENT_LOSE,
-  EVENT_POP,
-  EVENT_SCORE,
-  EVENT_THUD,
-  EVENT_WIN,
-  MODE_CHALLENGE as WORLD_CHALLENGE,
-  MODE_SANDBOX as WORLD_SANDBOX,
-  clearLoose,
-  createWorld,
-  goalText,
-  resetWorld,
-  stepWorld,
-  switchMode,
+  createWorld, resetWorld, spawnCrate, spawnPlank, spawnWheel, spawnBomb,
+  launchBall, detonate, dustPuff, updateParticles, updateBombs, scoreRubble,
+  checkEnd, clearSpawned, removeBody, starInPit,
 } from './world.js';
-import { ACTION_CLEAR, ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, ACTION_RESTART, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { drawScene } from './render.js';
 import {
-  isMuted,
-  playBoom,
-  playClick,
-  playLose,
-  playPop,
-  playScore,
-  playThud,
-  playWin,
-  setMuted,
+  unlockAudio, setMuted, isMuted, playThud, playCrack, playLaunch,
+  playBoom, playPop, playClick, playWin, playLose,
 } from './audio.js';
-import { stageShot } from './shots.js';
-
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+import { createInput, launchVelocity } from './input.js';
+import { shotFromUrl, setupShot } from './shots.js';
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const scoreEl = document.getElementById('score');
-const bestEl = document.getElementById('best');
-const dropsEl = document.getElementById('drops');
-const goalEl = document.getElementById('goal');
-const modeLabelEl = document.getElementById('mode-label');
-const messageEl = document.getElementById('message');
-const gravityEl = document.getElementById('gravity');
-const gravityValueEl = document.getElementById('gravity-value');
-const windEl = document.getElementById('wind');
-const soundBtn = document.getElementById('sound-btn');
-const titleOverlay = document.getElementById('title-overlay');
-const pausedOverlay = document.getElementById('paused-overlay');
-const overOverlay = document.getElementById('over-overlay');
-const overTitle = document.getElementById('over-title');
-const overText = document.getElementById('over-text');
-const overScore = document.getElementById('over-score');
-const overBest = document.getElementById('over-best');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
 
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+const game = {
+  world: createWorld(),
+  state: 'title',
+  tool: 'ball',
+  input: null,
+  lastTime: 0,
+  best: 0,
+  muted: false,
+};
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+try {
+  game.best = parseInt(localStorage.getItem('tumbleyard-best') || '0', 10) || 0;
+} catch (e) {
+  game.best = 0;
+}
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function showOverlay(id) {
+  for (const name of ['overlay-title', 'overlay-pause', 'overlay-win', 'overlay-lose']) {
+    $(name).classList.toggle('hidden', name !== id);
+  }
+  if (!id) {
+    for (const name of ['overlay-title', 'overlay-pause', 'overlay-win', 'overlay-lose']) {
+      $(name).classList.add('hidden');
+    }
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
+function setStatus(text) {
+  statusEl.textContent = text;
+  const hud = $('hud-status');
+  if (hud) hud.textContent = text;
 }
 
-// Ghost preview: the shape the pointer would spawn, for the toolbar's tool.
-// While a ball is being aimed, the ghost sits at the launch point.
-function ghostFor(input) {
-  const tool = input.state.tool;
-  if (!['ball', 'crate', 'plank', 'wheel'].includes(tool)) return null;
-  const style = BODY_STYLE[tool];
-  const aiming = tool === 'ball' && input.state.dragging;
-  return {
-    kind: style.kind,
-    x: aiming ? input.state.dragStartX : input.state.pointerX,
-    y: aiming ? input.state.dragStartY : input.state.pointerY,
-    r: style.r,
-    hw: style.w / 2,
-    hh: style.h / 2,
-    angle: 0,
-  };
-}
+game.status = function (text) {
+  game.world.message = text;
+  setStatus(text);
+};
 
-// The slingshot arrow while a ball is being aimed: from the launch point,
-// away from the drag, with a length that shows the throw's power.
-function aimFor(input) {
-  const s = input.state;
-  if (s.tool !== 'ball' || !s.dragging) return null;
-  const dx = s.dragStartX - s.pointerX;
-  const dy = s.dragStartY - s.pointerY;
-  if (Math.hypot(dx, dy) < 12) return null;
-  return { x0: s.dragStartX, y0: s.dragStartY, dx, dy };
-}
+game.unlockSound = function () {
+  unlockAudio();
+};
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  updateHud(readBest());
-  setOverlays(scene.screen);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world, scene.screen, {
-      pointerInside: false,
-      ghost: null,
-    });
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
+game.canPlay = function () {
+  return game.state === 'playing';
+};
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
+game.canGrab = function (body) {
+  if (game.world.mode === 'challenge' && body.kind === 'star') return false;
+  return body.kind !== 'ball' || game.world.mode === 'sandbox';
+};
 
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function updateHud() {
-    scoreEl.textContent = String(world.score);
-    bestEl.textContent = String(best);
-    dropsEl.textContent = world.mode === WORLD_SANDBOX ? '∞' : String(world.drops);
-    goalEl.textContent = goalText(world);
-    modeLabelEl.textContent = world.mode === WORLD_SANDBOX ? 'SANDBOX' : 'CHALLENGE';
-    if (world.messageTimer > 0 && world.message) {
-      messageEl.textContent = world.message;
-      messageEl.hidden = false;
-    } else {
-      messageEl.hidden = true;
-    }
-    document.querySelectorAll('.tool').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.tool === input.state.tool);
-    });
-    document.getElementById('mode-challenge').classList.toggle('active', world.mode === WORLD_CHALLENGE);
-    document.getElementById('mode-sandbox').classList.toggle('active', world.mode === WORLD_SANDBOX);
-    gravityValueEl.textContent = `${world.gravityScale.toFixed(2).replace(/0$/, '')}×`;
-  }
-
-  function setOverlays(next) {
-    titleOverlay.hidden = next !== SCREEN_TITLE;
-    pausedOverlay.hidden = next !== SCREEN_PAUSED;
-    overOverlay.hidden = next !== SCREEN_OVER;
-    if (next === SCREEN_OVER) {
-      overTitle.textContent = world.won ? 'Star secured!' : 'Out of balls!';
-      overText.textContent = world.won
-        ? `The star crate landed in the goal pit, with ${world.drops} ball${world.drops === 1 ? '' : 's'} to spare.`
-        : 'The tower still stands and the star never reached the pit.';
-      overScore.textContent = String(world.score);
-      overBest.textContent = String(best);
-    }
-  }
-
-  function showScreen(next) {
-    screen = next;
-    setOverlays(next);
-  }
-
-  function startGame(mode) {
-    if (mode && mode !== world.mode) switchMode(world, mode);
-    else resetWorld(world, world.mode);
-    accumulator = 0;
-    input.takeClicks();
-    showScreen(SCREEN_PLAY);
-    announce(
-      world.mode === WORLD_SANDBOX
-        ? 'Sandbox. Build anything.'
-        : `Challenge. Topple the star into the pit. ${DROPS_PER_RUN} balls.`,
-    );
-  }
-
-  function endGame() {
-    if (world.score > best) {
-      best = world.score;
-      saveBest(best);
-    }
-    showScreen(SCREEN_OVER);
-    if (world.won) {
-      playWin();
-      announce(`Star secured. Score ${world.score}. Best ${best}.`);
-    } else {
-      playLose();
-      announce(`Out of balls. Score ${world.score}. Best ${best}.`);
-    }
-  }
-
-  function handleEvents(events) {
-    if (events & EVENT_SCORE) playScore();
-    if (events & EVENT_BOOM) playBoom();
-    if (events & EVENT_POP) playPop();
-    if (events & EVENT_THUD) playThud(0.4);
-    if (events & EVENT_WIN) endGame();
-    else if (events & EVENT_LOSE) endGame();
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      setMuted(!isMuted());
-      soundBtn.textContent = isMuted() ? 'Sound: off' : 'Sound: on';
-    }
-    if (actions & ACTION_RESTART && screen !== SCREEN_TITLE) startGame();
-    if (actions & ACTION_CLEAR && screen === SCREEN_PLAY) {
-      clearLoose(world);
-      playClick();
-    }
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) {
-      startGame();
-    } else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      showScreen(SCREEN_PAUSED);
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      showScreen(SCREEN_PLAY);
-      announce('Playing.');
-    }
-  }
-
-  // The grab tool holds a piece on a spring to the pointer.
-  function handleGrab() {
-    const s = input.state;
-    if (screen !== SCREEN_PLAY || s.tool !== 'grab') {
-      world.dragBody = null;
-      return;
-    }
-    if (s.pointerDown) {
-      if (!world.dragBody) {
-        const b = bodyAt(world.bodies, s.pointerX, s.pointerY);
-        // The star crate cannot be carried in a challenge: it has to be
-        // knocked into the pit, not dragged there.
-        if (b && !(b.star && world.mode === WORLD_CHALLENGE)) world.dragBody = b;
-      }
-      if (world.dragBody) {
-        world.dragX = s.pointerX;
-        world.dragY = s.pointerY;
-      }
-    } else {
-      world.dragBody = null;
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      // The yard idles behind the title: clouds drift, nothing falls.
-      world.time += STEP;
-      return;
-    }
-    handleGrab();
-    const events = stepWorld(world, { clicks: input.takeClicks(), launches: input.takeLaunches() });
-    handleEvents(events);
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    updateHud();
-    renderer.draw(world, screen, {
-      pointerInside: input.state.pointerInside && screen === SCREEN_PLAY,
-      ghost: screen === SCREEN_PLAY ? ghostFor(input) : null,
-      aim: screen === SCREEN_PLAY ? aimFor(input) : null,
-    });
-  }
-
-  // Toolbar wiring.
+game.setTool = function (tool) {
+  game.tool = tool;
+  if (game.input) game.input.tool = tool;
   document.querySelectorAll('.tool').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      input.setTool(btn.dataset.tool);
-      playClick();
-    });
+    btn.classList.toggle('active', btn.dataset.tool === tool);
   });
-  gravityEl.addEventListener('input', () => {
-    world.gravityScale = Number(gravityEl.value);
-  });
-  windEl.addEventListener('change', () => {
-    world.windOn = windEl.checked;
-  });
-  document.getElementById('mode-challenge').addEventListener('click', () => {
-    if (screen !== SCREEN_TITLE) startGame(WORLD_CHALLENGE);
-    else switchMode(world, WORLD_CHALLENGE);
-    playClick();
-  });
-  document.getElementById('mode-sandbox').addEventListener('click', () => {
-    if (screen !== SCREEN_TITLE) startGame(WORLD_SANDBOX);
-    else switchMode(world, WORLD_SANDBOX);
-    playClick();
-  });
-  document.getElementById('clear-btn').addEventListener('click', () => {
-    if (screen === SCREEN_PLAY) {
-      clearLoose(world);
-      playClick();
+  playClick();
+};
+
+game.setModeButtons = function () {
+  $('mode-challenge').classList.toggle('active', game.world.mode === 'challenge');
+  $('mode-sandbox').classList.toggle('active', game.world.mode === 'sandbox');
+  $('balls-stat').style.display = game.world.mode === 'challenge' ? '' : 'none';
+};
+
+game.startMode = function (mode) {
+  resetWorld(game.world, mode);
+  game.state = 'playing';
+  game.setModeButtons();
+  showOverlay(null);
+  updateHud();
+  setStatus(game.world.message);
+};
+
+game.showTitle = function () {
+  game.state = 'title';
+  showOverlay('overlay-title');
+};
+
+game.restart = function () {
+  game.startMode(game.world.mode);
+  playClick();
+};
+
+game.togglePause = function () {
+  if (game.state === 'playing') {
+    game.state = 'paused';
+    showOverlay('overlay-pause');
+  } else if (game.state === 'paused') {
+    game.state = 'playing';
+    showOverlay(null);
+  }
+};
+
+game.toggleSound = function () {
+  game.muted = !game.muted;
+  setMuted(game.muted);
+  $('btn-sound').textContent = game.muted ? 'X' : '\u266A';
+};
+
+game.clearSpawned = function () {
+  if (!game.canPlay()) return;
+  clearSpawned(game.world);
+  game.status(game.world.mode === 'sandbox' ? 'Yard cleared. Build something new.' : 'Yard cleared. The tower is back.');
+  playPop();
+};
+
+game.tryLaunch = function (vx, vy) {
+  if (game.world.mode === 'challenge' && game.world.ballsLeft <= 0) {
+    game.status('Out of balls! Press R to try again.');
+    return false;
+  }
+  if (game.world.activeBall && bodySpeed(game.world.activeBall) > 240) {
+    game.status('Wait for your ball to settle before throwing the next one.');
+    return false;
+  }
+  launchBall(game.world, vx, vy);
+  playLaunch();
+  updateHud();
+  return true;
+};
+
+game.placeTool = function (tool, x, y) {
+  const world = game.world;
+  if (tool === 'crate') {
+    spawnCrate(world, x, y);
+    playPop();
+  } else if (tool === 'plank') {
+    spawnPlank(world, x, y);
+    playPop();
+  } else if (tool === 'wheel') {
+    const w = spawnWheel(world, x, y);
+    w.av = 2;
+    playPop();
+  } else if (tool === 'bomb') {
+    if (world.mode === 'challenge' && world.ballsLeft <= 0) {
+      game.status('A bomb costs a ball, and you are out. Press R to try again.');
+      return;
     }
-  });
-  document.getElementById('restart-btn').addEventListener('click', () => {
-    if (screen !== SCREEN_TITLE) startGame();
-  });
-  document.getElementById('pause-btn').addEventListener('click', () => {
-    if (screen === SCREEN_PLAY) showScreen(SCREEN_PAUSED);
-    else if (screen === SCREEN_PAUSED) showScreen(SCREEN_PLAY);
-  });
-  soundBtn.addEventListener('click', () => {
-    setMuted(!isMuted());
-    soundBtn.textContent = isMuted() ? 'Sound: off' : 'Sound: on';
-  });
-  document.getElementById('start-challenge').addEventListener('click', () => startGame(WORLD_CHALLENGE));
-  document.getElementById('start-sandbox').addEventListener('click', () => startGame(WORLD_SANDBOX));
-  document.getElementById('resume-btn').addEventListener('click', () => showScreen(SCREEN_PLAY));
-  document.getElementById('again-btn').addEventListener('click', () => startGame());
+    spawnBomb(world, x, y);
+    if (world.mode === 'challenge') {
+      world.ballsLeft--;
+      world.ballsUsed++;
+    }
+    playPop();
+    updateHud();
+  }
+};
 
-  // Leaving the tab pauses a running game rather than letting pieces fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) showScreen(SCREEN_PAUSED);
-  });
+game.eraseBody = function (body) {
+  if (body.kind === 'star') {
+    game.status('The star cannot be erased. Knock it into the pit instead.');
+    return;
+  }
+  if (removeBody(game.world, body)) {
+    dustPuff(game.world, body.x, body.y, 10);
+    playPop();
+  }
+};
 
-  setOverlays(SCREEN_TITLE);
-  announce('Tumbleyard. Build it, break it, topple the star. Press Space or click Start to play.');
-  requestAnimationFrame(frame);
+game.winGame = function (staged) {
+  if (game.state !== 'playing') return;
+  game.state = 'won';
+  const world = game.world;
+  const bonus = world.ballsLeft === Infinity ? 0 : world.ballsLeft * CHALLENGE.ballBonus;
+  const total = world.score + CHALLENGE.starBonus + bonus;
+  world.score = total;
+  if (total > game.best) {
+    game.best = total;
+    try { localStorage.setItem('tumbleyard-best', String(total)); } catch (e) { /* storage unavailable */ }
+  }
+  $('win-score').textContent = total;
+  $('win-text').textContent = staged
+    ? 'The star rolled home.'
+    : `Star bonus ${CHALLENGE.starBonus} + ${bonus} for balls left over.`;
+  showOverlay('overlay-win');
+  if (!staged) playWin();
+  updateHud();
+  setStatus('You win! The star is in the pit.');
+};
+
+game.loseGame = function () {
+  if (game.state !== 'playing') return;
+  game.state = 'lost';
+  showOverlay('overlay-lose');
+  playLose();
+  setStatus('Out of balls. The star is still standing.');
+};
+
+function updateHud() {
+  const world = game.world;
+  $('hud-score').textContent = world.score;
+  $('hud-best').textContent = game.best;
+  $('hud-balls').textContent = world.ballsLeft === Infinity ? '∞' : world.ballsLeft;
+  $('gravity-val').textContent = `${world.gravityScale.toFixed(1)}x`;
+  $('wind-val').textContent = world.wind > 0 ? `+${world.wind}` : `${world.wind}`;
 }
 
-function updateHud(best) {
-  scoreEl.textContent = String(world.score);
-  bestEl.textContent = String(best);
-  dropsEl.textContent = world.mode === WORLD_SANDBOX ? '∞' : String(world.drops);
-  goalEl.textContent = goalText(world);
-  modeLabelEl.textContent = world.mode === WORLD_SANDBOX ? 'SANDBOX' : 'CHALLENGE';
-  document.getElementById('mode-challenge').classList.toggle('active', world.mode === WORLD_CHALLENGE);
-  document.getElementById('mode-sandbox').classList.toggle('active', world.mode === WORLD_SANDBOX);
-}
-
-function setOverlays(screen) {
-  titleOverlay.hidden = screen !== SCREEN_TITLE;
-  pausedOverlay.hidden = screen !== SCREEN_PAUSED;
-  overOverlay.hidden = screen !== SCREEN_OVER;
-  if (screen === SCREEN_OVER) {
-    overTitle.textContent = world.won ? 'Star secured!' : 'Out of balls!';
-    overText.textContent = world.won
-      ? `The star crate landed in the goal pit, with ${world.drops} balls to spare.`
-      : 'The tower still stands and the star never reached the pit.';
-    overScore.textContent = String(world.score);
-    overBest.textContent = String(readBest());
+function onImpact(speed, x, y) {
+  const strength = Math.min((speed - 140) / 900, 1);
+  playThud(strength);
+  if (speed > 620) {
+    playCrack();
+    dustPuff(game.world, x, y, 6);
   }
 }
 
-if (shot) runShot(shot);
-else runGame();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now - game.lastTime) / 1000 || 0.016, 0.05);
+  game.lastTime = now;
+  const world = game.world;
+
+  if (game.state === 'playing') {
+    world.time += dt;
+    const windAccel = world.wind * 2.2;
+    stepWorld(world.bodies, dt, world.gravityScale, windAccel, onImpact);
+    updateBombs(world, dt, (bomb) => {
+      playBoom();
+      updateHud();
+    });
+    updateParticles(world, dt);
+    scoreRubble(world);
+    if (world.activeBall && (world.activeBall.dead || world.activeBall.y > WORLD.height + 80)) {
+      world.activeBall = null;
+    }
+    const end = checkEnd(world);
+    if (end === 'won') game.winGame(false);
+    else if (end === 'lost') game.loseGame();
+    if (world.score > game.best) game.best = world.score;
+  } else if (game.state === 'title') {
+    world.time += dt;
+    stepWorld(world.bodies, dt, world.gravityScale, 0, null);
+    updateParticles(world, dt);
+  }
+
+  const view = {
+    aiming: game.input ? game.input.aiming : false,
+    aimPoint: game.input ? game.input.aimPoint : { x: SLINGSHOT.x, y: SLINGSHOT.y },
+    launchVel: game.input && game.input.aiming ? launchVelocity(game.input.aimPoint) : null,
+    ballReady: game.state === 'playing' && (!game.world.activeBall || bodySpeed(game.world.activeBall) < 240),
+    ghost: null,
+  };
+  if (game.input && game.state === 'playing' && !game.input.aiming && !game.input.grabbed) {
+    const m = game.input.mouse;
+    const inside = m.x > 0 && m.x < WORLD.width && m.y > 0 && m.y < WORLD.groundTop + 40;
+    if (inside && game.input.tool !== 'ball') {
+      view.ghost = { x: m.x, y: m.y, tool: game.input.tool, ok: m.y < WORLD.groundTop - 20 };
+    }
+  }
+  drawScene(ctx, world, view);
+  updateHud();
+}
+
+function wireUi() {
+  document.querySelectorAll('.tool').forEach((btn) => {
+    btn.addEventListener('click', () => game.setTool(btn.dataset.tool));
+  });
+  $('mode-challenge').addEventListener('click', () => { game.startMode('challenge'); playClick(); });
+  $('mode-sandbox').addEventListener('click', () => { game.startMode('sandbox'); playClick(); });
+  $('btn-pause').addEventListener('click', () => game.togglePause());
+  $('btn-resume').addEventListener('click', () => game.togglePause());
+  $('btn-restart').addEventListener('click', () => game.restart());
+  $('btn-sound').addEventListener('click', () => game.toggleSound());
+  $('btn-clear').addEventListener('click', () => game.clearSpawned());
+  $('play-challenge').addEventListener('click', () => { unlockAudio(); game.startMode('challenge'); playClick(); });
+  $('play-sandbox').addEventListener('click', () => { unlockAudio(); game.startMode('sandbox'); playClick(); });
+  $('btn-again').addEventListener('click', () => game.restart());
+  $('btn-retry').addEventListener('click', () => game.restart());
+  $('btn-win-sandbox').addEventListener('click', () => game.startMode('sandbox'));
+  $('btn-lose-sandbox').addEventListener('click', () => game.startMode('sandbox'));
+  $('gravity').addEventListener('input', (e) => {
+    game.world.gravityScale = parseInt(e.target.value, 10) / 100;
+    updateHud();
+  });
+  $('wind').addEventListener('input', (e) => {
+    game.world.wind = parseInt(e.target.value, 10);
+    updateHud();
+  });
+}
+
+// Boot: build the yard, wire the controls, and run. A ?shot= URL stages a
+// screenshot scene instead of the title screen.
+resetWorld(game.world, 'challenge');
+game.input = createInput(canvas, game);
+wireUi();
+updateHud();
+game.setModeButtons();
+game.lastTime = performance.now();
+requestAnimationFrame(frame);
+
+const { shot, seed } = shotFromUrl();
+if (shot) {
+  const waitMs = setupShot(game, shot, seed);
+  window.__tumbleyardShot = { shot, waitMs };
+} else {
+  game.showTitle();
+}
+
+window.__tumbleyard = game;
+window.__tumbleyardWorld = game.world;
